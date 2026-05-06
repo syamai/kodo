@@ -25,6 +25,15 @@ from kodo.models import CLAUDE_OPUS
 from kodo.summarizer import Summarizer
 
 
+_TRUNC_SUFFIX = "...(truncated)"
+
+
+def _truncate(s, n: int) -> str:
+    """Coerce *s* to str and clip to *n* chars, appending a marker when clipped."""
+    s = str(s)
+    return s if len(s) <= n else s[:n] + _TRUNC_SUFFIX
+
+
 class ClaudeCodeOrchestrator(OrchestratorBase):
     """Orchestrator backed by a Claude Code session with MCP tools for agents."""
 
@@ -50,7 +59,19 @@ class ClaudeCodeOrchestrator(OrchestratorBase):
     ) -> CycleResult:
         if config is None:
             config = CycleConfig()
-        from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, ResultMessage
+        from claude_agent_sdk import (
+            AssistantMessage,
+            ClaudeAgentOptions,
+            ClaudeSDKClient,
+            ResultMessage,
+            TextBlock,
+            ThinkingBlock,
+            ToolResultBlock,
+            ToolUseBlock,
+        )
+
+        # Opt-in per Issue #50 — keeps default log volume identical to today.
+        per_turn_enabled = os.environ.get("KODO_LOG_PER_TURN", "0") == "1"
 
         log.emit(
             "cycle_start",
@@ -120,6 +141,40 @@ class ClaudeCodeOrchestrator(OrchestratorBase):
                 while True:
                     message = None
                     async for message in client.receive_response():
+                        if per_turn_enabled and isinstance(message, AssistantMessage):
+                            message_id = getattr(message, "message_id", None)
+                            for block in message.content:
+                                if isinstance(block, ToolUseBlock):
+                                    log.emit(
+                                        "tool_use_start",
+                                        orchestrator="claude_code",
+                                        tool_name=block.name,
+                                        tool_input=_truncate(block.input, 5000),
+                                        tool_use_id=block.id,
+                                        message_id=message_id,
+                                    )
+                                elif isinstance(block, ToolResultBlock):
+                                    log.emit(
+                                        "tool_use_end",
+                                        orchestrator="claude_code",
+                                        tool_use_id=block.tool_use_id,
+                                        output=_truncate(block.content, 5000),
+                                        is_error=block.is_error,
+                                    )
+                                elif isinstance(block, TextBlock):
+                                    log.emit(
+                                        "assistant_text",
+                                        orchestrator="claude_code",
+                                        text=block.text,
+                                        message_id=message_id,
+                                    )
+                                elif isinstance(block, ThinkingBlock):
+                                    log.emit(
+                                        "assistant_thinking",
+                                        orchestrator="claude_code",
+                                        text=block.thinking,
+                                        signature=block.signature,
+                                    )
                         if isinstance(message, ResultMessage):
                             result.exchanges = result.exchanges + (
                                 message.num_turns or 0
